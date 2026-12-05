@@ -17,6 +17,7 @@ YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval=1m&ra
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 BTC_EVERY = 2      # seconds
 STOCK_EVERY = 5    # seconds
+KEEP_EVERY_MS = 2000  # how often to undo moves Windows makes on its own
 CONFIG = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "desktop-ticker.json")
 APP_NAME = "DesktopTicker"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -89,6 +90,43 @@ def already_running():
         return False
 
 
+def monitor_work_area(x, y, w, h):
+    """Work area (left, top, right, bottom) of the monitor nearest this rectangle."""
+    try:
+        import ctypes.wintypes as wt
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+        user32 = ctypes.windll.user32
+        user32.MonitorFromRect.restype = wt.HANDLE
+        user32.MonitorFromRect.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD]
+        user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(MONITORINFO)]
+        mon = user32.MonitorFromRect(ctypes.byref(wt.RECT(x, y, x + w, y + h)), 2)  # MONITOR_DEFAULTTONEAREST
+        info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            return None
+        r = info.rcWork
+        return r.left, r.top, r.right, r.bottom
+    except Exception:
+        return None
+
+
+def raise_topmost(root):
+    """Put the widget back above other always-on-top windows such as the taskbar."""
+    try:
+        import ctypes.wintypes as wt
+        user32 = ctypes.windll.user32
+        user32.GetParent.restype = wt.HWND
+        user32.GetParent.argtypes = [wt.HWND]
+        user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wt.UINT]
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x0013)  # HWND_TOPMOST; no move/size/activate
+    except Exception:
+        pass
+
+
 def work_area():
     """Desktop area excluding the taskbar (left, top, right, bottom)."""
     try:
@@ -136,7 +174,7 @@ class Ticker:
         for w in [root, frame] + [w for row in self.rows.values() for w in row]:
             w.bind("<ButtonPress-1>", self.start_drag)
             w.bind("<B1-Motion>", self.drag)
-            w.bind("<ButtonRelease-1>", lambda e: self.save_cfg())
+            w.bind("<ButtonRelease-1>", self.end_drag)
             w.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
 
         root.update_idletasks()
@@ -144,6 +182,9 @@ class Ticker:
             root.geometry(f"+{self.cfg['x']}+{self.cfg['y']}")
         else:
             self.reset_position()
+
+        self._dragging = False
+        root.after(KEEP_EVERY_MS, self.keep_in_place)
 
         threading.Thread(target=self.poll, args=(BTC_EVERY, self.update_btc), daemon=True).start()
         threading.Thread(target=self.poll, args=(STOCK_EVERY, self.update_mkt), daemon=True).start()
@@ -178,11 +219,31 @@ class Ticker:
 
     # ---- window ----
     def start_drag(self, e):
+        self._dragging = True
         self._dx = e.x_root - self.root.winfo_x()
         self._dy = e.y_root - self.root.winfo_y()
 
     def drag(self, e):
         self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def end_drag(self, e):
+        self._dragging = False
+        self.save_cfg()
+
+    def keep_in_place(self):
+        """Undo moves Windows makes on its own (sleep, monitor changes) and stay above the taskbar."""
+        if not self._dragging:
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            x, y = self.cfg.get("x", self.root.winfo_x()), self.cfg.get("y", self.root.winfo_y())
+            area = monitor_work_area(x, y, w, h)
+            if area:
+                x = max(area[0], min(x, area[2] - w))
+                y = max(area[1], min(y, area[3] - h))
+            if (x, y) != (self.root.winfo_x(), self.root.winfo_y()):
+                self.root.geometry(f"+{x}+{y}")
+            if self.topmost.get():
+                raise_topmost(self.root)
+        self.root.after(KEEP_EVERY_MS, self.keep_in_place)
 
     def reset_position(self):
         self.root.update_idletasks()
@@ -211,6 +272,7 @@ class Ticker:
     def save_cfg(self):
         self.root.update_idletasks()
         cfg = {"x": self.root.winfo_x(), "y": self.root.winfo_y(), "topmost": self.topmost.get()}
+        self.cfg = cfg
         try:
             with open(CONFIG, "w") as f:
                 json.dump(cfg, f)
